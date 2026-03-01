@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Jiahao Lin</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Italiana&display=swap" rel="stylesheet">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #0a0a0a;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+  canvas {
+    display: block;
+    width: 100%; height: 100%;
+  }
+  #hint {
+    position: fixed;
+    bottom: 12%;
+    left: 50%;
+    transform: translateX(-50%);
+    font-family: 'Italiana', serif;
+    font-size: 14px;
+    letter-spacing: 0.3em;
+    color: rgba(255,255,255,0.25);
+    transition: opacity 0.8s ease;
+    pointer-events: none;
+    z-index: 10;
+  }
+  #hint.hidden { opacity: 0; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">click</div>
+<script>
+(function() {
+  'use strict';
+
+  // --- Config ---
+  const IS_MOBILE = window.innerWidth < 768;
+  const PIXEL_SIZE = IS_MOBILE ? 7 : 5;
+  const GAP = 1;
+  const CELL = PIXEL_SIZE + GAP;
+  const BG = '#0a0a0a';
+
+  // --- Canvas setup ---
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let W, H, COLS, ROWS;
+
+  function resize() {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = W;
+    canvas.height = H;
+    COLS = Math.floor(W / CELL);
+    ROWS = Math.floor(H / CELL);
+  }
+  resize();
+  window.addEventListener('resize', () => {
+    resize();
+    if (state === 'wave') buildWaveParticles();
+  });
+
+  // --- 8x8 Bayer matrix ---
+  const BAYER8 = [
+    [ 0, 32,  8, 40,  2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44,  4, 36, 14, 46,  6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [ 3, 35, 11, 43,  1, 33,  9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47,  7, 39, 13, 45,  5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21]
+  ];
+
+  function dither(r, g, b, x, y) {
+    const threshold = (BAYER8[y & 7][x & 7] / 64.0 - 0.5) * (255 / 4);
+    const levels = 5;
+    const step = 255 / (levels - 1);
+    const qr = Math.round(Math.min(255, Math.max(0, r + threshold)) / step) * step;
+    const qg = Math.round(Math.min(255, Math.max(0, g + threshold)) / step) * step;
+    const qb = Math.round(Math.min(255, Math.max(0, b + threshold)) / step) * step;
+    return [qr | 0, qg | 0, qb | 0];
+  }
+
+  // --- Particle pool ---
+  // Each particle: wx, wy (wave pos), tx, ty (text pos), x, y (current),
+  //   vx, vy, delay, color (wave), tcolor (text), alpha, hasTextTarget
+  let particles = [];
+  let state = 'loading'; // loading, wave, crashing, reforming, text
+  let stateTime = 0;
+  let mouseX = W / 2, mouseY = H / 2;
+
+  // --- Load image ---
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    buildWaveParticles();
+    state = 'wave';
+    stateTime = performance.now();
+    requestAnimationFrame(loop);
+  };
+  img.src = 'waves.jpeg';
+
+  // --- Build wave particles from dithered image ---
+  function buildWaveParticles() {
+    particles = [];
+    // Draw image to offscreen canvas to sample pixels
+    const oc = document.createElement('canvas');
+    const octx = oc.getContext('2d');
+    oc.width = W;
+    oc.height = H;
+
+    // Cover the canvas while maintaining aspect ratio
+    const imgRatio = img.width / img.height;
+    const canvasRatio = W / H;
+    let drawW, drawH, drawX, drawY;
+    if (canvasRatio > imgRatio) {
+      drawW = W;
+      drawH = W / imgRatio;
+      drawX = 0;
+      drawY = (H - drawH) / 2;
+    } else {
+      drawH = H;
+      drawW = H * imgRatio;
+      drawX = (W - drawW) / 2;
+      drawY = 0;
+    }
+    octx.drawImage(img, drawX, drawY, drawW, drawH);
+    const imageData = octx.getImageData(0, 0, W, H);
+    const data = imageData.data;
+
+    for (let col = 0; col < COLS; col++) {
+      for (let row = 0; row < ROWS; row++) {
+        const px = col * CELL;
+        const py = row * CELL;
+        // Sample center of pixel block
+        const sx = Math.min(px + (PIXEL_SIZE >> 1), W - 1);
+        const sy = Math.min(py + (PIXEL_SIZE >> 1), H - 1);
+        const idx = (sy * W + sx) * 4;
+        const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+
+        // Skip very dark pixels (background)
+        if (r < 15 && g < 15 && b < 15) continue;
+
+        const [dr, dg, db] = dither(r, g, b, col, row);
+
+        // Skip dithered-to-black
+        if (dr < 10 && dg < 10 && db < 10) continue;
+
+        particles.push({
+          wx: px, wy: py,
+          tx: 0, ty: 0,
+          x: px, y: py,
+          vx: 0, vy: 0,
+          delay: 0,
+          color: `rgb(${dr},${dg},${db})`,
+          cr: dr, cg: dg, cb: db,
+          tr: 232, tg: 224, tb: 208, // warm white #E8E0D0
+          alpha: 1,
+          hasTextTarget: false,
+          scattered: false,
+          colorLerp: 0
+        });
+      }
+    }
+  }
+
+  // --- Build text target positions ---
+  function buildTextTargets() {
+    const oc = document.createElement('canvas');
+    const octx = oc.getContext('2d');
+    oc.width = W;
+    oc.height = H;
+
+    // Render text
+    const fontSize = IS_MOBILE ? Math.floor(W * 0.16) : Math.floor(W * 0.09);
+    octx.fillStyle = '#fff';
+    octx.font = `900 ${fontSize}px 'Arial Black', 'Impact', sans-serif`;
+    octx.textAlign = 'center';
+    octx.textBaseline = 'middle';
+
+    const lineGap = fontSize * 0.15;
+    octx.fillText('JIAHAO', W / 2, H / 2 - fontSize * 0.5 - lineGap);
+    octx.fillText('LIN', W / 2, H / 2 + fontSize * 0.5 + lineGap);
+
+    const imageData = octx.getImageData(0, 0, W, H);
+    const data = imageData.data;
+
+    // Collect text pixel positions (on the grid)
+    const textPositions = [];
+    for (let col = 0; col < COLS; col++) {
+      for (let row = 0; row < ROWS; row++) {
+        const px = col * CELL;
+        const py = row * CELL;
+        const sx = Math.min(px + (PIXEL_SIZE >> 1), W - 1);
+        const sy = Math.min(py + (PIXEL_SIZE >> 1), H - 1);
+        const idx = (sy * W + sx) * 4;
+        if (data[idx] > 128) {
+          textPositions.push({ x: px, y: py });
+        }
+      }
+    }
+
+    // Shuffle text positions
+    for (let i = textPositions.length - 1; i > 0; i--) {
+      const j = Math.random() * (i + 1) | 0;
+      [textPositions[i], textPositions[j]] = [textPositions[j], textPositions[i]];
+    }
+
+    // Shuffle particles too for random assignment
+    const shuffled = particles.slice();
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.random() * (i + 1) | 0;
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+
+    // Assign text targets
+    const count = Math.min(textPositions.length, shuffled.length);
+    for (let i = 0; i < count; i++) {
+      shuffled[i].tx = textPositions[i].x;
+      shuffled[i].ty = textPositions[i].y;
+      shuffled[i].hasTextTarget = true;
+    }
+
+    // Non-text particles will scatter and fade
+    for (let i = count; i < shuffled.length; i++) {
+      shuffled[i].hasTextTarget = false;
+    }
+  }
+
+  // --- Crash origin: wave crest area ---
+  function getCrashOrigin() {
+    return { x: W * 0.35, y: H * 0.2 };
+  }
+
+  // --- Start crash ---
+  function startCrash() {
+    const hint = document.getElementById('hint');
+    if (hint) hint.classList.add('hidden');
+
+    buildTextTargets();
+
+    const origin = getCrashOrigin();
+
+    // Calculate max distance for delay normalization
+    let maxDist = 0;
+    for (const p of particles) {
+      const dx = p.wx - origin.x;
+      const dy = p.wy - origin.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > maxDist) maxDist = dist;
+    }
+
+    for (const p of particles) {
+      const dx = p.wx - origin.x;
+      const dy = p.wy - origin.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const normDist = dist / (maxDist || 1);
+
+      // Stagger delay: near crest first
+      p.delay = normDist * 1.2; // 0 to 1.2 seconds
+
+      // Scatter velocity: near crest = high upward spray, far = lower
+      const angle = Math.atan2(dy, dx);
+      const speed = (1 - normDist) * 800 + Math.random() * 200;
+
+      // Near-crest: upward spray bias
+      if (normDist < 0.3) {
+        p.vx = Math.cos(angle) * speed + (Math.random() - 0.5) * 400;
+        p.vy = -Math.abs(Math.sin(angle)) * speed - Math.random() * 600;
+      } else {
+        p.vx = Math.cos(angle) * speed * 0.5 + (Math.random() - 0.5) * 200;
+        p.vy = Math.sin(angle) * speed * 0.3 + Math.random() * 100;
+      }
+
+      p.scattered = false;
+      p.colorLerp = 0;
+    }
+
+    state = 'crashing';
+    stateTime = performance.now();
+  }
+
+  // --- Input ---
+  function handleClick() {
+    if (state === 'wave') {
+      startCrash();
+    }
+  }
+  canvas.addEventListener('click', handleClick);
+  canvas.addEventListener('touchend', (e) => {
+    e.preventDefault();
+    handleClick();
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    mouseX = e.clientX;
+    mouseY = e.clientY;
+  });
+
+  // --- Animation loop ---
+  let lastTime = 0;
+
+  function loop(now) {
+    requestAnimationFrame(loop);
+    const dt = Math.min((now - lastTime) / 1000, 0.05); // cap at 50ms
+    lastTime = now;
+
+    ctx.fillStyle = BG;
+    ctx.fillRect(0, 0, W, H);
+
+    if (state === 'wave') {
+      drawWave(now, dt);
+    } else if (state === 'crashing') {
+      updateCrash(now, dt);
+      drawParticles();
+    } else if (state === 'reforming') {
+      updateReform(now, dt);
+      drawParticles();
+    } else if (state === 'text') {
+      updateText(now, dt);
+      drawParticles();
+    }
+  }
+
+  // --- Wave state: draw dithered image with subtle float + parallax ---
+  function drawWave(now, dt) {
+    const elapsed = (now - stateTime) / 1000;
+    const floatY = Math.sin(elapsed * 0.5) * 3;
+    const floatX = Math.cos(elapsed * 0.3) * 2;
+
+    // Mouse parallax
+    const px = (mouseX / W - 0.5) * 8;
+    const py = (mouseY / H - 0.5) * 5;
+
+    // Batch by color for performance
+    const colorMap = new Map();
+    for (const p of particles) {
+      const key = p.color;
+      if (!colorMap.has(key)) colorMap.set(key, []);
+      colorMap.get(key).push(p);
+    }
+
+    for (const [color, pts] of colorMap) {
+      ctx.fillStyle = color;
+      for (const p of pts) {
+        const x = p.wx + floatX + px;
+        const y = p.wy + floatY + py;
+        ctx.fillRect(x, y, PIXEL_SIZE, PIXEL_SIZE);
+      }
+    }
+  }
+
+  // --- Crash state: scatter particles ---
+  function updateCrash(now, dt) {
+    const elapsed = (now - stateTime) / 1000;
+    const gravity = 500;
+    let allScattered = true;
+
+    for (const p of particles) {
+      if (elapsed < p.delay) {
+        // Still in wave position
+        allScattered = false;
+        continue;
+      }
+
+      if (!p.scattered) {
+        p.scattered = true;
+        p.x = p.wx;
+        p.y = p.wy;
+      }
+
+      // Apply physics
+      p.vy += gravity * dt;
+      p.vx *= 0.99; // slight drag
+      p.vy *= 0.99;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+
+    // Transition to reforming after enough chaos
+    if (elapsed > 2.5) {
+      state = 'reforming';
+      stateTime = now;
+      // Ensure all are scattered
+      for (const p of particles) {
+        if (!p.scattered) {
+          p.scattered = true;
+          p.x = p.wx;
+          p.y = p.wy;
+        }
+      }
+    }
+  }
+
+  // --- Reform state: spring physics toward text ---
+  function updateReform(now, dt) {
+    const elapsed = (now - stateTime) / 1000;
+    const springK = 4.0; // spring constant
+    const damping = 0.85;
+    let settled = true;
+
+    for (const p of particles) {
+      if (p.hasTextTarget) {
+        // Spring toward text target
+        const dx = p.tx - p.x;
+        const dy = p.ty - p.y;
+
+        p.vx += dx * springK;
+        p.vy += dy * springK;
+        p.vx *= damping;
+        p.vy *= damping;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+
+        // Color lerp
+        p.colorLerp = Math.min(1, p.colorLerp + dt * 0.8);
+
+        const dist = Math.abs(dx) + Math.abs(dy);
+        if (dist > 2 || Math.abs(p.vx) > 1 || Math.abs(p.vy) > 1) {
+          settled = false;
+        }
+      } else {
+        // Scatter off-screen and fade
+        p.vy += 200 * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.alpha = Math.max(0, p.alpha - dt * 0.6);
+      }
+    }
+
+    if (elapsed > 3.5 || (settled && elapsed > 1.5)) {
+      state = 'text';
+      stateTime = now;
+      // Snap text particles to targets
+      for (const p of particles) {
+        if (p.hasTextTarget) {
+          p.x = p.tx;
+          p.y = p.ty;
+          p.vx = 0;
+          p.vy = 0;
+          p.colorLerp = 1;
+        }
+      }
+    }
+  }
+
+  // --- Text state: gentle floating ---
+  function updateText(now, dt) {
+    const elapsed = (now - stateTime) / 1000;
+    // Particles are at their text positions, just float gently
+    for (const p of particles) {
+      if (!p.hasTextTarget) continue;
+      p.colorLerp = 1;
+    }
+  }
+
+  // --- Draw particles (used in crash/reform/text states) ---
+  function drawParticles() {
+    const elapsed = (performance.now() - stateTime) / 1000;
+
+    // Wave state particles that haven't scattered yet (during crash)
+    if (state === 'crashing') {
+      const crashElapsed = (performance.now() - stateTime) / 1000;
+
+      // Batch unscattered by color
+      const unscatteredMap = new Map();
+      for (const p of particles) {
+        if (!p.scattered) {
+          const key = p.color;
+          if (!unscatteredMap.has(key)) unscatteredMap.set(key, []);
+          unscatteredMap.get(key).push(p);
+        }
+      }
+      // Draw with wave float
+      const floatY = Math.sin(crashElapsed * 0.5) * 3;
+      const floatX = Math.cos(crashElapsed * 0.3) * 2;
+      for (const [color, pts] of unscatteredMap) {
+        ctx.fillStyle = color;
+        for (const p of pts) {
+          ctx.fillRect(p.wx + floatX, p.wy + floatY, PIXEL_SIZE, PIXEL_SIZE);
+        }
+      }
+    }
+
+    // Draw scattered/reforming/text particles
+    for (const p of particles) {
+      if (state === 'crashing' && !p.scattered) continue;
+      if (p.alpha <= 0) continue;
+
+      // Skip offscreen
+      if (p.x < -PIXEL_SIZE || p.x > W + PIXEL_SIZE ||
+          p.y < -PIXEL_SIZE || p.y > H + PIXEL_SIZE) continue;
+
+      // Color interpolation
+      const t = p.colorLerp;
+      const r = p.cr + (p.tr - p.cr) * t | 0;
+      const g = p.cg + (p.tg - p.cg) * t | 0;
+      const b = p.cb + (p.tb - p.cb) * t | 0;
+
+      if (p.alpha < 1) {
+        ctx.fillStyle = `rgba(${r},${g},${b},${p.alpha})`;
+      } else {
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+      }
+      ctx.fillRect(p.x, p.y, PIXEL_SIZE, PIXEL_SIZE);
+    }
+
+    // Text state: subtle float
+    if (state === 'text') {
+      // Already drawn above with positions, add gentle motion next frame
+      const textElapsed = (performance.now() - stateTime) / 1000;
+      const floatY = Math.sin(textElapsed * 0.4) * 2;
+      const floatX = Math.cos(textElapsed * 0.25) * 1.5;
+      // Apply float offset for next frame
+      for (const p of particles) {
+        if (p.hasTextTarget) {
+          p.x = p.tx + floatX;
+          p.y = p.ty + floatY;
+        }
+      }
+    }
+  }
+
+  // --- Start ---
+  // Show loading
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, W, H);
+})();
+</script>
+</body>
+</html>
